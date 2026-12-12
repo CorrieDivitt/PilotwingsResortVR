@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <errno.h>
+#include <string.h>
 
 #define MAX_HANDLES 4096
 #define MAX_THREADS 32
@@ -369,6 +370,7 @@ uint32_t k_session_for(const char *name) {
     return k_new_handle(o);
 }
 
+int g_stereo_probe;   /* VR F2 probe: set when PWR_SLIDER is valid */
 static void init_config_pages(void) {
     /* kernel config page: values for an old-3DS retail unit, application memory type 0 (64 MiB) */
     wr8(VA_CONFIG + 0x02, 0x22);              /* KERNEL_VERSIONREVISION/minor (kernel 2.34) */
@@ -383,6 +385,15 @@ static void init_config_pages(void) {
     wr32(VA_CONFIG + 0x44, 0x02C00000);       /* SYSMEMALLOC */
     wr32(VA_CONFIG + 0x48, 0x01400000);       /* BASEMEMALLOC */
     wr32(VA_SHARED + 0x04, 1);                /* RUNNING_HW: product */
+    {   /* VR F2 probe: PWR_SLIDER=<0..1> writes the 3D slider float at shared page +0x80 (+0x84 stays 0) */
+        const char *e = getenv("PWR_SLIDER"); char *end = NULL; float f = 0;
+        if (e) f = strtof(e, &end);
+        if (e && end != e && f >= 0.0f && f <= 1.0f) {
+            uint32_t u; float rb; memcpy(&u, &f, 4); wr32(VA_SHARED + 0x80, u); u = rd32(VA_SHARED + 0x80); memcpy(&rb, &u, 4);
+            g_stereo_probe = 1;
+            fprintf(stderr, "pwr: stereo probe ON: slider=%.3f written at 0x%08X (readback %.3f)\n", f, VA_SHARED + 0x80, rb);
+        }
+    }
 }
 
 void k_init(void) {

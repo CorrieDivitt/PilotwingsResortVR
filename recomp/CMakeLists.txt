@@ -56,7 +56,7 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/shaders/pica_nd.frag.inc
   COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/shaders
   COMMAND ${GLSLC} --target-env=vulkan1.3 -O -DNO_FRAG_DEPTH -mfmt=c -o ${CMAKE_BINARY_DIR}/shaders/pica_nd.frag.inc ${CMAKE_SOURCE_DIR}/runtime/shaders/pica.frag
   DEPENDS ${CMAKE_SOURCE_DIR}/runtime/shaders/pica.frag)
-set(RUNTIME_SOURCES runtime/main.c runtime/kernel.c runtime/services.c runtime/fs.c runtime/gsp.c runtime/pica.c runtime/video.c runtime/dsp.c runtime/pica_sw.c runtime/input.c runtime/pica_vk.c runtime/pica_vsgen.c runtime/mii.c runtime/freelook.c runtime/drawdist.c
+set(RUNTIME_SOURCES runtime/main.c runtime/kernel.c runtime/services.c runtime/fs.c runtime/gsp.c runtime/pica.c runtime/video.c runtime/dsp.c runtime/pica_sw.c runtime/input.c runtime/pica_vk.c runtime/pica_vsgen.c runtime/mii.c runtime/freelook.c runtime/drawdist.c runtime/vr_eyetest.c runtime/vr_head.c
     ${CMAKE_BINARY_DIR}/shaders/pica.vert.inc ${CMAKE_BINARY_DIR}/shaders/pica_vs.vert.inc ${CMAKE_BINARY_DIR}/shaders/pica.frag.inc
     ${CMAKE_BINARY_DIR}/shaders/present.vert.inc ${CMAKE_BINARY_DIR}/shaders/present.frag.inc
     ${CMAKE_BINARY_DIR}/shaders/fsr_easu.frag.inc ${CMAKE_BINARY_DIR}/shaders/fsr_rcas.frag.inc ${CMAKE_BINARY_DIR}/shaders/pica_nd.frag.inc)

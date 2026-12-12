@@ -18,10 +18,13 @@ import funcs as F
 # host functions run at the entry of a guest function (before its body), e.g. to print the game's debug log
 HOOKS={0x210814:'rt_log_printf', 0x1b51f8:'gsp_gx_enqueue_hook',   # GX enqueue: gsp.c copies queued command lists
        0x149aa4:'freelook_pre', 0x1e34f0:'freelook_pre', 0x1ffb8c:'freelook_pre',   # chase camera updates (freelook.c)
-       0x19b50c:'setting_pre', 0x19b634:'setting_pre'}                              # REAL settings by name (drawdist.c)
+       0x19b50c:'setting_pre', 0x19b634:'setting_pre',   # REAL settings by name (drawdist.c)
+       0x2b821c:'vr_eyetest_pre',                       # VR F3 eyetest (vr_eyetest.c)
+       0x20a864:'vr_head_cam_pre', 0x20a894:'vr_head_proj_pre'}   # VR F3 head (vr_head.c)
 # host functions run after a guest function returns
 POST_HOOKS={0x149aa4:'freelook_post', 0x1e34f0:'freelook_post', 0x1ffb8c:'freelook_post',
-            0x19b50c:'setting_post', 0x19b634:'setting_post'}
+            0x19b50c:'setting_post', 0x19b634:'setting_post', 0x2b821c:'vr_eyetest_post',   # VR F3 eyetest
+            0x20a864:'vr_head_cam_post'}   # VR F3 head
 # debug: PWR_TRACE_FUNCS=addr[,addr] at generation time prints entry registers and the return value of those functions
 TRACE_FUNCS={int(x,16) for x in os.environ.get('PWR_TRACE_FUNCS','').split(',') if x.strip()}
 

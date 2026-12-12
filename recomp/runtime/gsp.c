@@ -41,6 +41,54 @@ static void screen_from_lcd_regs(int scr) {
     screens[scr].addr = va; screens[scr].format = hw(b + 0x70) & 7; screens[scr].stride = hw(b + 0x90); screens[scr].valid = 1;
 }
 
+/* VR F2 probe (PWR_SLIDER): does the game hand over a separate right-eye top image? */
+extern int g_stereo_probe;
+static unsigned pr_swaps, pr_diff, pr_distinct; static uint32_t pr_lastl, pr_lastr;
+static void probe_top_swap(uint32_t l, uint32_t r) {
+    if (!g_stereo_probe) return;
+    pr_swaps++; if (r != l) pr_diff++;
+    if (r != pr_lastr) pr_distinct++;
+    pr_lastl = l; pr_lastr = r;
+}
+static void probe_log(void) {   /* once per second, from the VBlank tick (G held) */
+    static struct timespec last;
+    if (!g_stereo_probe) return;
+    struct timespec n; clock_gettime(CLOCK_MONOTONIC, &n);
+    if (n.tv_sec == last.tv_sec) return;
+    last = n;
+    fprintf(stderr, "pwr: stereo probe: swaps=%u right!=left=%u distinct_right=%u last left=0x%08x right=0x%08x reg470=0x%08x "
+            "regL=%08x/%08x regR=%08x/%08x sel=%08x\n", pr_swaps, pr_diff, pr_distinct, pr_lastl, pr_lastr, hw(0x400470),
+            hw(0x400468), hw(0x40046C), hw(0x400494), hw(0x400498), hw(0x400478));
+}
+
+/* VR F2 probe (PWR_SHOW_EYE=left|right|wiggle): scan the top screen out of the right framebuffer the game hands over */
+static uint32_t top_right;   /* right-eye vaddr of the last top-screen swap (0: none seen) */
+static unsigned eye_vblanks; static int eye_logged;
+static int show_eye_mode(void) {   /* 0 off, 1 left, 2 right, 3 wiggle */
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("PWR_SHOW_EYE"); m = 0;
+        if (e && !strcmp(e, "left")) m = 1; else if (e && !strcmp(e, "right")) m = 2; else if (e && !strcmp(e, "wiggle")) m = 3;
+        if (m) fprintf(stderr, "pwr: show-eye probe ON: mode=%s\n", e);
+    }
+    return m;
+}
+static void eye_dt_log(uint32_t src, uint32_t dst, uint32_t idim, uint32_t odim, uint32_t flags) {   /* DisplayTransfer src -> dst */
+    static int n; static struct timespec last; static uint32_t ps[16], pd[16], pc[16]; static int np;
+    if (!show_eye_mode()) return;
+    if (n < 20) { n++; fprintf(stderr, "pwr: eye-probe DisplayTransfer %08x -> %08x in %ux%u out %ux%u fmt %u->%u flags %08x\n",
+                               src, dst, idim & 0xffff, idim >> 16, odim & 0xffff, odim >> 16, (flags >> 8) & 7, (flags >> 12) & 7, flags); }
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    if (t.tv_sec != last.tv_sec) {
+        if (np) { fprintf(stderr, "pwr: eye-probe DisplayTransfers last second:");
+                  for (int i = 0; i < np; i++) fprintf(stderr, " %08x->%08x x%u", ps[i], pd[i], pc[i]);
+                  fprintf(stderr, "\n"); }
+        np = 0; last = t;
+    }
+    for (int i = 0; i < np; i++) if (ps[i] == src && pd[i] == dst) { pc[i]++; return; }
+    if (np < 16) { ps[np] = src; pd[np] = dst; pc[np] = 1; np++; }
+}
+
 unsigned g_gsp_top_swaps;   /* top-screen framebuffer swaps = game frames */
 static uint32_t sh(void) { return shmem ? shmem->addr : 0; }
 
@@ -86,6 +134,7 @@ static void take_fb_info(int screen) {
         /* FrameBufferInfo: active_fb, left vaddr, right vaddr, stride, format, select, attribute */
         screens[screen].addr = rd32(e + 4); screens[screen].stride = rd32(e + 12);
         screens[screen].format = rd32(e + 16) & 7; screens[screen].valid = 1;
+        if (screen == 0) { probe_top_swap(rd32(e + 4), rd32(e + 8)); top_right = rd32(e + 8); }   /* VR F2 probe */
         wr8(base + 1, 0);
         screen_from_regs = 0;   /* per-frame swaps through shared memory take over from the initial LCD registers */
         if (screen == 0) g_gsp_top_swaps++;
@@ -117,6 +166,8 @@ void gsp_vblank(void) {
         if (maxlag > 0 && lag > maxlag) { GXT("vblank held (lag %d)\n", lag); pthread_mutex_unlock(&G); return; }
     }
     GXT("vblank\n");
+    probe_log();   /* VR F2 probe */
+    eye_vblanks++; show_eye_mode();   /* VR F2 probe */
     if (shmem && shmem->addr) { take_fb_info(0); take_fb_info(1); }
     push_irq(GSP_IRQ_VBLANK_TOP); push_irq(GSP_IRQ_VBLANK_BOTTOM);
     pthread_mutex_unlock(&G);
@@ -125,7 +176,15 @@ void gsp_vblank(void) {
 int gsp_screens(ScreenSource *top, ScreenSource *bottom) {
     pthread_mutex_lock(&G);
     if (screen_from_regs) { screen_from_lcd_regs(0); screen_from_lcd_regs(1); }
-    *top = screens[0]; *bottom = screens[1]; pthread_mutex_unlock(&G);
+    *top = screens[0]; *bottom = screens[1];
+    {   /* VR F2 probe (PWR_SHOW_EYE): top screen from the right framebuffer; left when none is known */
+        int m = show_eye_mode();
+        if (m >= 2 && top_right && !screen_from_regs && (m == 2 || (eye_vblanks / 30) & 1)) {
+            top->addr = top_right;
+            if (!eye_logged) { eye_logged = 1; fprintf(stderr, "pwr: show-eye probe: first right-eye frame presented (right=0x%08x left=0x%08x)\n", top_right, screens[0].addr); }
+        }
+    }
+    pthread_mutex_unlock(&G);
     return top->valid || bottom->valid;
 }
 
@@ -320,7 +379,8 @@ static void *gx_worker(void *arg) {
             if (w[1]) irq = GSP_IRQ_PSC0;
             if (w[4]) irq2 = GSP_IRQ_PSC1;
             break;
-        case 0x03: display_transfer(w[1], w[2], w[3], w[4], w[5]); pica_vk_display_transfer(w[1], w[2], w[3], w[4], w[5]); irq = GSP_IRQ_PPF; break;
+        case 0x03: eye_dt_log(w[1], w[2], w[3], w[4], w[5]);   /* VR F2 probe */
+                   display_transfer(w[1], w[2], w[3], w[4], w[5]); pica_vk_display_transfer(w[1], w[2], w[3], w[4], w[5]); irq = GSP_IRQ_PPF; break;
         case 0x04: texture_copy(w[1], w[2], w[3], w[4], w[5]); pica_vk_scanout_invalidate(w[2], w[2] + w[3]); irq = GSP_IRQ_PPF; break;
         case 0x05: break;                                                                             /* FlushCacheRegions */
         default: fprintf(stderr, "gsp: unknown GX command %02x\n", w[0] & 0xff);
@@ -367,6 +427,7 @@ void gsp_handle(KThread *t, uint32_t *cmd, KObject *s) {
     case 0x05: { /* SetBufferSwap(screen, FrameBufferInfo) */
         int scr = cmd[1] & 1;
         screens[scr].addr = cmd[3]; screens[scr].stride = cmd[5]; screens[scr].format = cmd[6] & 7; screens[scr].valid = 1;
+        if (scr == 0) { probe_top_swap(cmd[3], cmd[4]); top_right = cmd[4]; }   /* VR F2 probe */
         cmd[0] = HDR(5, 1, 0); cmd[1] = RES_OK; break;
     }
     case 0x0C: /* TriggerCmdReqQueue */
