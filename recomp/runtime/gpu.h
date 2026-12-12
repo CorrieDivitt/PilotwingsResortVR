@@ -17,6 +17,7 @@ typedef struct { uint32_t addr, stride, format; int valid; } ScreenSource;
 
 void gsp_hang_report(void);                                     /* GX/interrupt queue state (stderr), with k_hang_report */
 void gsp_vblank(void);                                         /* host 60 Hz tick: framebuffer swaps + VBlank irqs */
+int  gsp_screens_r(ScreenSource *top, ScreenSource *bottom, uint32_t *right);   /* VR F3-host: also the top right-eye framebuffer address */
 int  gsp_screens(ScreenSource *top, ScreenSource *bottom);     /* current scan-out sources; 0 before any setup */
 void gsp_handle(KThread *t, uint32_t *cmd, KObject *s);
 

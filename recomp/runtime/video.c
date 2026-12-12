@@ -18,6 +18,7 @@
  * overlay (below); 3D resolution and anisotropic filtering are passed to pica_vk.c. */
 #include "gpu.h"
 #include "input.h"
+#include "vr_xr.h"
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
@@ -75,6 +76,20 @@ static int opt_free_look = 0;       /* right stick orbits the chase camera (free
 static int opt_drawdist = 1;        /* draw distance multiplier (drawdist.c), read when the game starts */
 static int fs_last = 1;   /* the fullscreen mode F11 toggles to */
 
+/* VR F3-host step 3: with PWR_VR=1 the 3D internal scale is at least PWR_VR_SCALE (default 2; pica_vk keeps no high-resolution scan-out
+   images at 1x). PWR_VR_SCALE=1 does not force anything: the eye images then come from the 400x240 guest-size screens (xr_pic_frame). */
+static int vr_final_res = 1;   /* the scale actually applied while PWR_VR=1 */
+static void apply_quality(void) {
+    int res = opt_res;
+    if (vr_xr_enabled()) {
+        static int told;
+        const char *e = getenv("PWR_VR_SCALE"); int n = e && *e ? atoi(e) : 2; if (n < 1) n = 1; if (n > 4) n = 4;
+        if (res < n) res = n;
+        vr_final_res = res;
+        if (!told) { told = 1; fprintf(stderr, "vr: step3: internal scale %d (PWR_VR_SCALE=%d, launcher gave %d)\n", res, n, opt_res); }
+    }
+    pica_vk_quality(res, opt_aniso);
+}
 static int pick(const char *v, const char *const *names, int n) { for (int i = 0; i < n; i++) if (!strcmp(v, names[i])) return i; return -1; }
 int video_option(const char *name, const char *value) {
     int i;
@@ -84,8 +99,8 @@ int video_option(const char *name, const char *value) {
     else if (!strcmp(name, "fullscreen") && (i = pick(value, fs_names, 3)) >= 0) { opt_fs = i; if (i) fs_last = i; }
     else if (!strcmp(name, "auto_gameplay") && (i = pick(value, layout_names, L_AUTO)) >= 0) opt_auto_gameplay = i;
     else if (!strcmp(name, "fsr_sharpness")) { char *e; double v = strtod(value, &e); if (*e || v < 0 || v > 2) return -1; opt_sharp = (float)v; }
-    else if (!strcmp(name, "resolution")) { i = atoi(value); if (i < 1 || i > 4) return -1; opt_res = i; pica_vk_quality(opt_res, opt_aniso); }
-    else if (!strcmp(name, "aniso")) { i = atoi(value); if (i != 1 && i != 2 && i != 4 && i != 8 && i != 16) return -1; opt_aniso = i; pica_vk_quality(opt_res, opt_aniso); }
+    else if (!strcmp(name, "resolution")) { i = atoi(value); if (i < 1 || i > 4) return -1; opt_res = i; apply_quality(); }
+    else if (!strcmp(name, "aniso")) { i = atoi(value); if (i != 1 && i != 2 && i != 4 && i != 8 && i != 16) return -1; opt_aniso = i; apply_quality(); }
     else if (!strcmp(name, "show_fps")) opt_fps = !strcmp(value, "1") || !strcmp(value, "on") || !strcmp(value, "true");
     else if (!strcmp(name, "select_layout")) opt_select_layout = !strcmp(value, "1") || !strcmp(value, "on") || !strcmp(value, "true");
     else if (!strcmp(name, "draw_distance")) { i = atoi(value); if (i < 1 || i > 4) return -1; opt_drawdist = i; drawdist_set(i); }
@@ -170,11 +185,16 @@ static VkSampler smp_linear;
 static VkDescriptorSetLayout dsl;
 static VkPipelineLayout play;
 static VkPipeline pipe, pipe_easu, pipe_rcas, pipe_rgba;   /* screens/overlay; FSR upscale into fsr_tmp; FSR sharpen; un-rotate into hi_scr */
-static Img fsr_tmp[2], tex_ov, tex_fps, hi_scr[2], tex_toast;          /* FSR intermediates (top, bottom); settings overlay; frame counter;
-                                                               the screens at the 3D internal resolution (pica_vk scan-out, screen-oriented) */
+static Img fsr_tmp[2], tex_ov, tex_fps, hi_scr[3], tex_toast;          /* FSR intermediates (top, bottom); settings overlay; frame counter;
+                                                               the screens at the 3D internal resolution (pica_vk scan-out, screen-oriented;
+                                                               [2] = top screen, right eye, VR only) */
 int pica_vk_scanout(uint32_t addr, VkImageView *view, uint32_t *w, uint32_t *h);
+int pica_vk_scan_slot(uint32_t addr);
 void pica_vk_scan_lock(int on);
-static VkBuffer up_buf; static VkDeviceMemory up_mem; static uint8_t *up_ptr;   /* uploads: screens, then overlay, then frame counter */
+void pica_vk_submit_failed(const char *where, int res);
+static VkBuffer up_buf; static VkDeviceMemory up_mem; static uint8_t *up_ptr;   /* uploads: screens, then overlay, then frame counter, then toast, then (PWR_VR=1) the right-eye top screen */
+static Img tex_top_r;     /* VR step 3 at internal scale 1: the right eye's guest-size top screen (400x240) */
+static uint8_t top_r_px[TOP_W * SCR_H * 4];
 /* on-screen UI panels, in 1x units: drawn at a whole-number scale k (1..4, font_ui.h) that suits the window and shown pixel
    for pixel, so text stays sharp at any window size; the pixel buffers hold the largest scale */
 #define OV_W 420
@@ -189,6 +209,7 @@ static uint8_t ov_px[OV_W * OV_H * 4 * UI_KMAX * UI_KMAX], fps_px[FPS_W * FPS_H 
 #define UP_OV (sizeof top_px + sizeof bot_px)
 #define UP_FPS (UP_OV + sizeof ov_px)
 #define UP_TOAST (UP_FPS + sizeof fps_px)
+#define UP_RIGHT (UP_TOAST + sizeof toast_px)   /* PWR_VR=1 only: the buffer is this much larger */
 static PFN_vkCmdPushDescriptorSetKHR push_desc;
 typedef struct { float dst[4], src[4]; int mode[4]; float extra[4]; } Push;
 
@@ -234,9 +255,11 @@ static int gpu_init(void) {
     if (!vk13) return -1;
     push_desc = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
     if (!push_desc) return -1;
-    if (img_make(&tex_top, TOP_W, SCR_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
-        img_make(&tex_bot, BOT_W, SCR_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return -1;
-    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = UP_TOAST + sizeof toast_px, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
+    int vrx = vr_xr_enabled();   /* VR step 3 at scale 1 copies tex_top / tex_top_r into the eye swapchains */
+    if (img_make(&tex_top, TOP_W, SCR_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (vrx ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)) ||
+        img_make(&tex_bot, BOT_W, SCR_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        (vrx && img_make(&tex_top_r, TOP_W, SCR_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) return -1;
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = UP_TOAST + sizeof toast_px + (vrx ? sizeof top_r_px : 0), .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
     VK(vkCreateBuffer(dev, &bi, NULL, &up_buf));
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, up_buf, &mr);
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
@@ -327,7 +350,12 @@ int video_init(int scale) {
     const char *exts[16]; if (ne > 16) ne = 16; SDL_Vulkan_GetInstanceExtensions(win, &ne, exts);
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "pwr", .apiVersion = VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai, .enabledExtensionCount = ne, .ppEnabledExtensionNames = exts };
-    VK(vkCreateInstance(&ici, NULL, &inst));
+    int xr = 0;   /* VR F3-host: PWR_VR=1 creates the Vulkan instance and device through the OpenXR runtime (vr_xr.c) */
+    if (vr_xr_enabled() && !vr_xr_init()) {
+        if (vr_xr_create_vk_instance(&ici, &inst) == VK_SUCCESS) xr = 1;
+        else { inst = VK_NULL_HANDLE; vr_xr_abort(); }
+    }
+    if (!xr) VK(vkCreateInstance(&ici, NULL, &inst));
     if (!SDL_Vulkan_CreateSurface(win, inst, &surf)) { fprintf(stderr, "video: surface: %s\n", SDL_GetError()); return -1; }
     uint32_t np = 8; VkPhysicalDevice pds[8]; VK(vkEnumeratePhysicalDevices(inst, &np, pds));
     for (uint32_t i = 0; i < np && !phys; i++) {
@@ -338,10 +366,31 @@ int video_init(int scale) {
         }
     }
     if (!phys) { fprintf(stderr, "video: no Vulkan device can present to the window\n"); return -1; }
+    if (xr) {   /* the physical device the runtime wants must be the one we use */
+        VkPhysicalDevice xp = vr_xr_graphics_device(inst);
+        if (xp && xp == phys) fprintf(stderr, "vr: step2: the runtime's physical device equals the one we would have picked\n");
+        else if (xp) {
+            fprintf(stderr, "vr: step2: the runtime's physical device DIFFERS from the one we would have picked; using the runtime's\n");
+            uint32_t nq = 16; VkQueueFamilyProperties qp[16]; vkGetPhysicalDeviceQueueFamilyProperties(xp, &nq, qp); int found = 0;
+            for (uint32_t q = 0; q < nq && !found; q++) {
+                VkBool32 pres = 0; vkGetPhysicalDeviceSurfaceSupportKHR(xp, q, surf, &pres);
+                if ((qp[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) && pres) { phys = xp; qfam = q; found = 1; }
+            }
+            if (!found) { fprintf(stderr, "vr: step2: the runtime's device cannot present to the window; flat only\n"); xr = 0; vr_xr_abort(); }
+        } else { xr = 0; vr_xr_abort(); }
+    }
     VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(phys, &pp);
     fprintf(stderr, "video: Vulkan device %s\n", pp.deviceName);
-    float prio = 1;
-    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1, .pQueuePriorities = &prio };
+    float prio = 1, prio2[2] = { 1, 1 };
+    int own = 0; uint32_t fq = 0;   /* own queue is the default (PWR_VR_QUEUE=shared turns it off): queue 1 of our graphics family is for the OpenXR session alone */
+    if (xr) {
+        uint32_t nq = 16; VkQueueFamilyProperties qp[16]; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qp); if (qfam < nq) fq = qp[qfam].queueCount;
+        if (vr_xr_want_own_queue()) {
+            if (fq >= 2) own = 1;
+            else fprintf(stderr, "vr: queue mode: own queue wanted (the default, PWR_VR_QUEUE=shared turns it off) but queue family %u has only %u queue(s); staying shared\n", qfam, fq);
+        }
+    }
+    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = own ? 2 : 1, .pQueuePriorities = own ? prio2 : &prio };
     /* the hardware PICA renderer (pica_vk.c) and the GPU presenter need Vulkan 1.3 dynamic rendering + extended dynamic state and push descriptors */
     VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13 };
@@ -358,8 +407,11 @@ int video_init(int scale) {
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = vk13 ? &en2 : NULL, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
         .enabledExtensionCount = vk13 ? 2 : 1, .ppEnabledExtensionNames = dext };
     if (!vk13) fprintf(stderr, "video: no Vulkan 1.3 dynamic rendering/push descriptors: hardware PICA renderer and GPU presenter unavailable\n");
-    VK(vkCreateDevice(phys, &dci, NULL, &dev));
+    if (xr && vr_xr_create_vk_device(phys, &dci, &dev) != VK_SUCCESS) { xr = 0; dev = VK_NULL_HANDLE; vr_xr_abort(); }
+    if (!xr) VK(vkCreateDevice(phys, &dci, NULL, &dev));
     vkGetDeviceQueue(dev, qfam, 0, &queue);
+    if (vr_xr_enabled()) apply_quality();   /* step 3: scale >= 2 (also when no resolution option was given) */
+    if (xr) vr_xr_start(inst, phys, dev, qfam, own, fq);   /* session + XR thread (empty frames); logs and stays flat on failure */
     /* swapchain format first (the presenter's target uses it), then the presenter, then the swapchain-sized resources */
     { uint32_t nf = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surf, &nf, NULL); VkSurfaceFormatKHR fm[64]; if (nf > 64) nf = 64; vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surf, &nf, fm);
       sc_format = fm[0].format; for (uint32_t i = 0; i < nf; i++) if (fm[i].format == VK_FORMAT_B8G8R8A8_UNORM) sc_format = fm[i].format; }
@@ -479,8 +531,8 @@ static void ov_change(int i, int d) {
     case OI_FS: opt_fs = wrap(opt_fs, d, 3); if (opt_fs) fs_last = opt_fs; apply_fullscreen(); break;
     case OI_FILTER: opt_filter = wrap(opt_filter, d, F_COUNT); break;
     case OI_SHARP: opt_sharp += 0.25f * (float)d; if (opt_sharp < 0) opt_sharp = 0; if (opt_sharp > 2) opt_sharp = 2; break;
-    case OI_RES: opt_res = wrap(opt_res - 1, d, 4) + 1; pica_vk_quality(opt_res, opt_aniso); break;
-    case OI_ANISO: for (k = 0; k < 5 && aniso_steps[k] != opt_aniso; k++); opt_aniso = aniso_steps[wrap(k < 5 ? k : 0, d, 5)]; pica_vk_quality(opt_res, opt_aniso); break;
+    case OI_RES: opt_res = wrap(opt_res - 1, d, 4) + 1; apply_quality(); break;
+    case OI_ANISO: for (k = 0; k < 5 && aniso_steps[k] != opt_aniso; k++); opt_aniso = aniso_steps[wrap(k < 5 ? k : 0, d, 5)]; apply_quality(); break;
     case OI_FPS: opt_fps = !opt_fps; break;
     case OI_SELECT: opt_select_layout = !opt_select_layout; break;
     case OI_FREELOOK: opt_free_look = !opt_free_look; freelook_enable(opt_free_look); break;
@@ -678,7 +730,7 @@ static const Img *hi_screen(int i, const ScreenSource *s, int screen_w) {
     Img *t = &hi_scr[i];
     if (t->w != lh || t->h != lw) {
         img_free(t);
-        if (img_make(t, lh, lw, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) return NULL;
+        if (img_make(t, lh, lw, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return NULL;
     }
     begin_pass(t, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
     gpu_quad_view(pipe_rgba, v, lw, lh, VK_IMAGE_LAYOUT_GENERAL, 1, (Rect){ 0, 0, (float)lh, (float)lw, 1 }, (float)lh, (float)lw, 0, 0, NULL);
@@ -699,6 +751,48 @@ static void upload(const Img *t, VkDeviceSize off) {   /* whole image from up_bu
     VkBufferImageCopy cp = { .bufferOffset = off, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { t->w, t->h, 1 } };
     vkCmdCopyBufferToImage(cmdbuf, up_buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
     barrier_img(t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+}
+
+/* VR F3-host step 3: copy a screen image (hi_scr, UNORM) into an acquired OpenXR swapchain image (RGBA8, same size). hi_scr goes
+   back to SHADER_READ_ONLY (the window path samples it); the swapchain image ends in COLOR_ATTACHMENT_OPTIMAL as the release needs. */
+static void xr_pic_copy(const Img *src, VkImage dst, int blit) {
+    barrier_img(src->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier_img(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    if (blit) {   /* destination is not RGBA8 (e.g. A2B10G10R10_UNORM): the blit converts the normalized values */
+        VkImageBlit ib = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0, 0, 0 }, { (int32_t)src->w, (int32_t)src->h, 1 } },
+                           .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { 0, 0, 0 }, { (int32_t)src->w, (int32_t)src->h, 1 } } };
+        vkCmdBlitImage(cmdbuf, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, VK_FILTER_NEAREST);
+    } else {
+        VkImageCopy ic = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .extent = { src->w, src->h, 1 } };
+        vkCmdCopyImage(cmdbuf, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    }
+    barrier_img(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    barrier_img(src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+}
+/* inside the scan lock window, after hi_screen for the left eye (l: NULL when missing). Returns 1 when swapchain images were acquired and the
+   copies recorded: the caller releases them (vr_xr_pic_release) after the submit. Every skip is counted by reason inside vr_xr.c. */
+static int xr_pic_frame(const ScreenSource *top, uint32_t top_r, const Img *l) {
+    ScreenSource tr = *top; tr.addr = top_r; if (!top_r) tr.valid = 0;
+    const Img *r;
+    if (vr_final_res < 2) {   /* scale 1: no hi-res images exist; both eyes from the guest-size 400x240 top screens (tex_top is already uploaded) */
+        l = top->valid && top->addr ? &tex_top : NULL;
+        r = NULL;
+        if (tr.valid && tr.addr && tex_top_r.img) {
+            decode_screen(&tr, TOP_W, top_r_px); memcpy(up_ptr + UP_RIGHT, top_r_px, sizeof top_r_px); upload(&tex_top_r, UP_RIGHT); r = &tex_top_r;
+        }
+    } else r = hi_screen(2, &tr, TOP_W);
+    int lowres = vr_final_res < 2;
+    vr_xr_pic_note_source(0, top->addr, l && !lowres ? pica_vk_scan_slot(top->addr) : -1, l ? l->w : 0, l ? l->h : 0);
+    vr_xr_pic_note_source(1, top_r, r && !lowres ? pica_vk_scan_slot(top_r) : -1, r ? r->w : 0, r ? r->h : 0);
+    int test = vr_xr_colortest();
+    if (!l) vr_xr_pic_skip(VR_SKIP_NO_HIRES_L);
+    if (!r && !test) vr_xr_pic_skip(VR_SKIP_NO_HIRES_R);
+    if (!l || (!r && !test)) return 0;
+    if (!test && (l->w != r->w || l->h != r->h)) { vr_xr_pic_skip(VR_SKIP_SIZE); return 0; }
+    VkImage out[2];
+    if (vr_xr_pic_acquire(l->w, l->h, out)) return 0;
+    xr_pic_copy(l, out[0], vr_xr_pic_blit(0)); xr_pic_copy(test ? l : r, out[1], vr_xr_pic_blit(1));
+    return 1;
 }
 
 static double now_s(void) { return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency(); }
@@ -745,7 +839,7 @@ int video_frame(void) {
     if (opt_layout == L_AUTO) auto_update(now_s(), bottom_click);
 
     ScreenSource top, bottom;
-    gsp_screens(&top, &bottom); decode_screen(&top, TOP_W, top_px); decode_screen(&bottom, BOT_W, bot_px);
+    uint32_t top_right_addr = 0; gsp_screens_r(&top, &bottom, &top_right_addr); decode_screen(&top, TOP_W, top_px); decode_screen(&bottom, BOT_W, bot_px);
     static int test = -1; if (test < 0) test = getenv("PWR_TESTPATTERN") != NULL;
     if (test) for (int y = 0; y < SCR_H; y++) for (int x = 0; x < 50; x++) {   /* colour bars down the left edge of both screens */
         int band = y * 6 / SCR_H; uint8_t *d = top_px + ((size_t)y * TOP_W + (size_t)x) * 4, *d2 = bot_px + ((size_t)y * BOT_W + (size_t)x) * 4;
@@ -768,6 +862,7 @@ int video_frame(void) {
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     vkResetCommandBuffer(cmdbuf, 0); vkBeginCommandBuffer(cmdbuf, &bi);
+    int xr_pic = 0;   /* VR step 3: swapchain images acquired for this frame */
     if (gpu_ok && vk13) pica_vk_scan_lock(1);   /* until submitted: a 3D resolution change must not free a scan-out image in use */
     if (gpu_ok) {
         float W = (float)sc_extent.width, H = (float)sc_extent.height;
@@ -794,6 +889,7 @@ int video_frame(void) {
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT };
         vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
         const Img *st = hi_screen(0, &top, TOP_W), *sb = hi_screen(1, &bottom, BOT_W);
+        if (vr_xr_pic_enabled()) xr_pic = xr_pic_frame(&top, top_right_addr, st);   /* PWR_VR=1 only */
         if (!st) st = &tex_top; if (!sb) sb = &tex_bot;
         if (toast_text && (toast_dirty || tex_toast.w != (uint32_t)(TOAST_W * ks))) {
             int w = TOAST_W * ks, h = TOAST_H * ks; ui_img(&tex_toast, w, h);
@@ -839,11 +935,18 @@ int video_frame(void) {
     VkSubmitInfo sub = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &sem_acquire, .pWaitDstStageMask = &ws,
         .commandBufferCount = 1, .pCommandBuffers = &cmdbuf, .signalSemaphoreCount = 1, .pSignalSemaphores = &sem_done[idx] };
     pthread_mutex_lock(&queue_lock);
-    vkQueueSubmit(queue, 1, &sub, fence);
+    { VkResult sr = vkQueueSubmit(queue, 1, &sub, fence); if (sr) pica_vk_submit_failed("video present submit", sr); }
     if (gpu_ok && vk13) pica_vk_scan_lock(0);
     VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &sem_done[idx], .swapchainCount = 1, .pSwapchains = &swap, .pImageIndices = &idx };
     r = vkQueuePresentKHR(queue, &pi);
     pthread_mutex_unlock(&queue_lock);
+    if (xr_pic) {
+        if (vr_xr_own_queue()) {   /* the session is on another queue: nothing orders its use of the images behind our copy, so wait for the submit's fence first */
+            double tf = now_s(); VkResult wr = vkWaitForFences(dev, 1, &fence, VK_TRUE, 100000000ull);
+            vr_xr_note_fence_wait((now_s() - tf) * 1000.0, wr != VK_SUCCESS);
+        }
+        vr_xr_pic_release();   /* shared queue: the runtime orders its use of the images behind the copies on this queue */
+    }
     if (r != VK_SUCCESS) { g_vid_present_fail++; g_vid_last_err = r; } else g_vid_presented++;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
     return 1;
@@ -857,6 +960,7 @@ void video_queue_lock(void) { pthread_mutex_lock(&queue_lock); }
 void video_queue_unlock(void) { pthread_mutex_unlock(&queue_lock); }
 
 void video_shutdown(void) {
+    vr_xr_shutdown();   /* VR F3-host: thread, session, instance before the device goes away (no-op unless PWR_VR=1) */
     if (dev) { pthread_mutex_lock(&queue_lock); vkDeviceWaitIdle(dev); pthread_mutex_unlock(&queue_lock); }
     SDL_Quit();
 }

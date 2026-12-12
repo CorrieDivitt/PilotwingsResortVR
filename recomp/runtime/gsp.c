@@ -173,10 +173,11 @@ void gsp_vblank(void) {
     pthread_mutex_unlock(&G);
 }
 
-int gsp_screens(ScreenSource *top, ScreenSource *bottom) {
+int gsp_screens_r(ScreenSource *top, ScreenSource *bottom, uint32_t *right) {   /* right: top-screen right-eye vaddr (0: none seen); may be NULL */
     pthread_mutex_lock(&G);
     if (screen_from_regs) { screen_from_lcd_regs(0); screen_from_lcd_regs(1); }
     *top = screens[0]; *bottom = screens[1];
+    if (right) *right = top_right;   /* VR F3-host step 3: same lock hold as the left address */
     {   /* VR F2 probe (PWR_SHOW_EYE): top screen from the right framebuffer; left when none is known */
         int m = show_eye_mode();
         if (m >= 2 && top_right && !screen_from_regs && (m == 2 || (eye_vblanks / 30) & 1)) {
@@ -187,6 +188,7 @@ int gsp_screens(ScreenSource *top, ScreenSource *bottom) {
     pthread_mutex_unlock(&G);
     return top->valid || bottom->valid;
 }
+int gsp_screens(ScreenSource *top, ScreenSource *bottom) { return gsp_screens_r(top, bottom, NULL); }
 
 /* ---- GX commands ---- */
 static const int bpp_of[8] = { 4, 3, 2, 2, 2, 0, 0, 0 };   /* RGBA8, RGB8, RGB565, RGB5A1, RGBA4 */

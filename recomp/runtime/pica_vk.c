@@ -140,9 +140,10 @@ static uint32_t lut_uploaded_version = UINT32_MAX; static VkDeviceSize lut_off; 
 static uint32_t prog_uploaded_version = UINT32_MAX; static VkDeviceSize prog_off;  /* same for the vertex shader program */
 unsigned long long g_vk_draws, g_vk_batches, g_vk_uploads, g_vk_tex_uploads, g_vk_passes, g_vk_gpu_us, g_vk_wait_us, g_vk_flush_us, g_vk_verts, g_vk_idx;
 /* one command list's costs, for the "slow list" report in pica_vk_flush (lists of 50 ms and more) */
-static struct { double t0, pipe_ms, tex_ms, surf_ms; unsigned pipes, texs, surfs; unsigned long long draws0, passes0; } bs;
+static struct { double t0, lockwait_ms, pipe_ms, tex_ms, surf_ms; unsigned pipes, texs, surfs; unsigned long long draws0, passes0; } bs;
 static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6; }
 static VkQueryPool qpool; static float ts_period;
+static void qlock_timed(void) { double t = now_ms(); video_queue_lock(); bs.lockwait_ms += now_ms() - t; }   /* the GX thread's wait for the queue lock, summed per list */
 static uint32_t batch_no, list_no = 1;   /* list_no: bumped at every flush; guest bytes are re-checked once per value */
 static void barrier_all(VkCommandBuffer cb, VkPipelineStageFlags src, VkAccessFlags sa, VkPipelineStageFlags dst, VkAccessFlags da) {
     VkMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = sa, .dstAccessMask = da };
@@ -796,6 +797,14 @@ static void end_uploads(void) {
    next part starts with a full barrier, so it runs after this one (uploads included). The batch's fence and
    write-backs stay at its end (pica_vk_flush). PWR_VK_KICK=<draws> per part (default 200, 0 = one part per batch). */
 static uint32_t kick_draws;
+/* submit failure report: the first VK_ERROR_DEVICE_LOST gets one clear line; repeated failures log at most once per second with a count */
+void pica_vk_submit_failed(const char *where, int res) {
+    static int lost_logged; static unsigned skipped; static double last_t;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double t = ts.tv_sec + ts.tv_nsec * 1e-9;
+    if (res == -4 && !lost_logged) { lost_logged = 1; fprintf(stderr, "video: VULKAN DEVICE LOST (VkResult -4) in %s; the picture will freeze\n", where); last_t = t; return; }
+    if (t - last_t < 1.0) { skipped++; return; }
+    fprintf(stderr, "pica_vk: submit failed (%d) in %s (%u more since the last line)\n", res, where, skipped); skipped = 0; last_t = t;
+}
 static void kick(void) {
     static int every = -1; if (every < 0) { const char *e = getenv("PWR_VK_KICK"); every = e ? atoi(e) : 200; }
     if (!every || !recording || ++kick_draws < (uint32_t)every || part + 1 >= MAX_PARTS) return;
@@ -805,8 +814,8 @@ static void kick(void) {
     vkEndCommandBuffer(cb_up); vkEndCommandBuffer(cb_draw);
     VkCommandBuffer cbs[2] = { cb_up, cb_draw };
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 2, .pCommandBuffers = cbs };
-    video_queue_lock(); VkResult r = vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE); video_queue_unlock();
-    if (r) fprintf(stderr, "pica_vk: submit failed (%d)\n", r);
+    qlock_timed(); VkResult r = vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE); video_queue_unlock();
+    if (r) pica_vk_submit_failed("pica_vk kick", r);
     part++; cb_up = cb_part[part][0]; cb_draw = cb_part[part][1];
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     vkResetCommandBuffer(cb_up, 0); vkBeginCommandBuffer(cb_up, &bi);
@@ -845,8 +854,8 @@ void pica_vk_flush(void) {
     VkCommandBuffer cbs[2] = { cb_up, cb_draw };
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 2, .pCommandBuffers = cbs };
     g_vk_batches++;
-    video_queue_lock(); VkResult r = vkQueueSubmit(queue, 1, &si, fence); video_queue_unlock();
-    if (r) fprintf(stderr, "pica_vk: submit failed (%d)\n", r);
+    qlock_timed(); VkResult r = vkQueueSubmit(queue, 1, &si, fence); video_queue_unlock();
+    if (r) pica_vk_submit_failed("pica_vk flush", r);
     else { struct timespec w0, w1; clock_gettime(CLOCK_MONOTONIC, &w0); vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX); vkResetFences(dev, 1, &fence);
            clock_gettime(CLOCK_MONOTONIC, &w1); g_vk_wait_us += (unsigned long long)((w1.tv_sec - w0.tv_sec) * 1000000LL + (w1.tv_nsec - w0.tv_nsec) / 1000); }
     recording = 0; list_no++;
@@ -857,8 +866,8 @@ void pica_vk_flush(void) {
         double end = now_ms(), total = end - bs.t0; static int nslow;
         if (total >= 50.0 && nslow++ < 100)
             fprintf(stderr, "pica_vk: slow list %.0f ms: new pipelines %u (%.0f ms), texture uploads %u (%.0f ms), target uploads %u (%.0f ms), "
-                    "write-back %.0f ms, gpu %.0f ms (first part to fence), draws %llu, passes %llu\n", total, bs.pipes, bs.pipe_ms, bs.texs, bs.tex_ms,
-                    bs.surfs, bs.surf_ms, end - t_wb, gpu_ms, g_vk_draws - bs.draws0, g_vk_passes - bs.passes0);
+                    "write-back %.0f ms, gpu %.0f ms (first part to fence), lockwait %.1f ms, draws %llu, passes %llu\n", total, bs.pipes, bs.pipe_ms, bs.texs, bs.tex_ms,
+                    bs.surfs, bs.surf_ms, end - t_wb, gpu_ms, bs.lockwait_ms, g_vk_draws - bs.draws0, g_vk_passes - bs.passes0);
     }
     for (int i = 0; i < ndead; i++) { vkDestroyImageView(dev, dead[i].view, NULL); vkDestroyImage(dev, dead[i].img, NULL); vkFreeMemory(dev, dead[i].mem, NULL); }
     ndead = 0;
@@ -947,7 +956,8 @@ void pica_vk_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32
     barrier_all(cb_scan, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     vkEndCommandBuffer(cb_scan);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb_scan };
-    video_queue_lock(); VkResult r = vkQueueSubmit(queue, 1, &si, scan_fence); video_queue_unlock();
+    qlock_timed(); VkResult r = vkQueueSubmit(queue, 1, &si, scan_fence); video_queue_unlock();
+    if (r) pica_vk_submit_failed("pica_vk scan copy", r);
     scan_used = r == VK_SUCCESS;
     scans[k].valid = r == VK_SUCCESS;
     pthread_mutex_unlock(&scan_lock);
@@ -955,6 +965,10 @@ void pica_vk_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32
 /* video.c, between pica_vk_scan_lock(1) and (0) (held until its submission, so a rescale cannot free the image first):
    the image for an LCD framebuffer address, stored like the framebuffer (w = 240 lines, h = screen width), layout GENERAL */
 void pica_vk_scan_lock(int on) { if (on) pthread_mutex_lock(&scan_lock); else pthread_mutex_unlock(&scan_lock); }
+int pica_vk_scan_slot(uint32_t addr) {   /* VR F3-host step 3 (log only): index of the valid scan-out slot for this framebuffer address, -1 if none */
+    for (int i = 0; i < MAX_SCAN; i++) if (scans[i].valid && scans[i].addr == addr) return i;
+    return -1;
+}
 int pica_vk_scanout(uint32_t addr, VkImageView *view, uint32_t *w, uint32_t *h) {
     for (int i = 0; i < MAX_SCAN; i++) if (scans[i].valid && scans[i].addr == addr) { *view = scans[i].im.view; *w = scans[i].w * (uint32_t)cur_scale; *h = scans[i].h * (uint32_t)cur_scale; return 1; }
     return 0;
